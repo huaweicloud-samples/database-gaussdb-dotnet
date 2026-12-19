@@ -51,6 +51,23 @@ await using (var reader = await cmd.ExecuteReaderAsync())
 }
 ```
 
+## Running the tests
+
+The test suite is verified in CI against an **openGauss 5.0.0** baseline (see `.github/workflows/test.yml`), with a small exclusion list for cases that the baseline service cannot support (backend SSL, replication, etc.).
+
+Running the full suite unfiltered against a different server — for example, a Huawei Cloud GaussDB instance — **will produce failures**, because GaussDB and openGauss differ in behavior in areas such as security policies, replication, and system views. These differences are expected; they do not indicate driver bugs by themselves.
+
+- **CI baseline (openGauss):** set `GAUSSDB_TEST_PROFILE=ci-baseline` (enabled automatically in CI via
+  `GITHUB_ACTIONS`, but must be set explicitly for local runs), point `NPGSQL_TEST_DB` at an openGauss 5.0.0
+  database and run `dotnet tool restore && dotnet tool run dotnet-exec ./build.cs --args --target=test`.
+  The profile exclusions are defined in `build.cs`.
+- **Remote GaussDB (product):** set `GAUSSDB_TEST_PROFILE=local-product` and follow
+  [docs/remote-gaussdb-local-testing.md](docs/remote-gaussdb-local-testing.md), which describes how to create a
+  disposable test database on a remote single-node GaussDB server and run with the `local-product` profile.
+  This profile keeps the run focused on cases that are valid for that topology and has a verified zero-failure baseline.
+
+Do not run the tests against a shared or important database: the tests create, modify, and drop many objects.
+
 ## License
 
 This project is released under of the [PostgreSQL License](https://opensource.org/license/PostgreSQL).
