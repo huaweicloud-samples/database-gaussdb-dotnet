@@ -86,6 +86,124 @@ sealed partial class GaussDBReadBuffer : IDisposable
         // Cast to uint to remove the sign extension (ReadPosition is never negative)
         => _flushedBytes + (uint)ReadPosition;
 
+    // While a binary COPY export is in progress, this is the cumulative position just past the end of
+    // the CopyData payload currently being consumed. Servers are free to split the COPY stream across
+    // CopyData messages at arbitrary offsets (e.g. in the middle of a row or even a single field), so
+    // reads that would cross this position must stop exactly at the boundary and consume the next
+    // message's 5-byte header instead of treating protocol bytes as row data. -1 when not in a COPY export.
+    long _copyDataMessageEnd = -1;
+
+    // While in a COPY export, Ensure must not read past the requested byte count while no CopyData
+    // boundary is armed (i.e. while parsing protocol messages or reading one's header): an over-eager
+    // fill would pull subsequent CopyData headers and payloads into the buffer before the boundary is
+    // known, which cannot be undone. With the boundary armed, the room clamp keeps over-reads within
+    // the current payload, so exact filling is unnecessary there.
+    bool _copyExactFill;
+
+    internal void SetCopyFillMode() => _copyExactFill = true;
+
+    internal void ClearCopyFillMode() => _copyExactFill = false;
+
+    internal void SetCopyDataMessageEnd(long end)
+    {
+        Debug.Assert(end >= 0);
+        _copyDataMessageEnd = end;
+    }
+
+    internal void ClearCopyDataMessageEnd() => _copyDataMessageEnd = -1;
+
+    /// Whether the current CopyData payload has been fully consumed (i.e. the next bytes on the wire
+    /// belong to a protocol message header rather than to COPY data). False when not in a COPY export.
+    internal bool CopyDataMessageFullyConsumed
+        => _copyDataMessageEnd >= 0 && CumulativeReadPosition == _copyDataMessageEnd;
+
+    /// Number of bytes left in the current CopyData payload (0 when there is no active boundary or
+    /// the payload has already been overconsumed, e.g. after an error).
+    internal int CopyDataMessageRemaining
+    {
+        get
+        {
+            var remaining = _copyDataMessageEnd - CumulativeReadPosition;
+            return remaining > 0 ? checked((int)remaining) : 0;
+        }
+    }
+
+    /// Number of bytes still available in the current CopyData payload, starting from the position
+    /// where newly-read data would be placed (flushed bytes plus unconsumed buffered bytes).
+    long CopyDataRoom => _copyDataMessageEnd - _flushedBytes - FilledBytes;
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    void ReadCopyDataMessageHeader()
+    {
+        Span<byte> header = stackalloc byte[5];
+        var offset = 0;
+        try
+        {
+            while (offset < header.Length)
+            {
+                var read = Underlying.Read(header.Slice(offset));
+                if (read == 0)
+                    throw new EndOfStreamException();
+                offset += read;
+            }
+        }
+        catch (Exception e) when (e is not EndOfStreamException)
+        {
+            throw Connector.Break(new GaussDBException("Exception while reading from stream", e));
+        }
+
+        FinishCopyDataMessageHeader(header[0], BinaryPrimitives.ReadInt32BigEndian(header.Slice(1)));
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    async ValueTask ReadCopyDataMessageHeaderAsync(CancellationToken cancellationToken)
+    {
+        // stackalloc can't cross awaits; extract the values before returning the pooled array.
+        byte code;
+        int length;
+        var pooled = ArrayPool<byte>.Shared.Rent(5);
+        try
+        {
+            var offset = 0;
+            while (offset < 5)
+            {
+                var read = await Underlying.ReadAsync(pooled.AsMemory(offset, 5 - offset), cancellationToken).ConfigureAwait(false);
+                if (read == 0)
+                    throw new EndOfStreamException();
+                offset += read;
+            }
+            code = pooled[0];
+            length = BinaryPrimitives.ReadInt32BigEndian(pooled.AsSpan(1));
+        }
+        catch (Exception e) when (e is not EndOfStreamException)
+        {
+            throw Connector.Break(new GaussDBException("Exception while reading from stream", e));
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(pooled);
+        }
+
+        FinishCopyDataMessageHeader(code, length);
+    }
+
+    void FinishCopyDataMessageHeader(byte code, int length)
+    {
+        // Note: the 5 header bytes are deliberately NOT added to _flushedBytes. CumulativeReadPosition
+        // must stay aligned with the logical COPY data stream (PgReader computes field offsets from it),
+        // so the new boundary is expressed relative to the unchanged position instead.
+        if (code != (byte)BackendMessageCode.CopyData)
+            throw Connector.Break(new GaussDBException(
+                $"Unexpected message code '{(char)code}' encountered in the middle of a COPY data stream"));
+        var payloadLen = length - 4;
+        if (payloadLen < 0)
+            throw Connector.Break(new GaussDBException("Invalid COPY data message length"));
+        // The logical COPY data stream is the concatenation of all CopyData payloads, so the new
+        // boundary extends the previous one by the incoming payload length. Do not compute it from
+        // _flushedBytes: buffered (not yet consumed) bytes from the previous payload would offset it.
+        _copyDataMessageEnd += payloadLen;
+    }
+
     internal readonly byte[] Buffer;
     internal int FilledBytes;
 
@@ -299,6 +417,25 @@ sealed partial class GaussDBReadBuffer : IDisposable
                 try
                 {
                     var toRead = buffer.Size - buffer.FilledBytes;
+                    if (buffer._copyDataMessageEnd >= 0)
+                    {
+                        long room;
+                        while ((room = buffer.CopyDataRoom) <= 0)
+                        {
+                            if (async)
+                                await buffer.ReadCopyDataMessageHeaderAsync(finalCt).ConfigureAwait(false);
+                            else
+                                buffer.ReadCopyDataMessageHeader();
+                        }
+                        if (toRead > room)
+                            toRead = (int)room;
+                    }
+                    else if (buffer._copyExactFill && toRead > count)
+                    {
+                        // No boundary is armed (we are between CopyData messages): read exactly what
+                        // was requested so protocol bytes of the next message stay on the wire.
+                        toRead = count;
+                    }
                     var read = async
                         ? await buffer.Underlying.ReadAsync(buffer.Buffer.AsMemory(buffer.FilledBytes, toRead), finalCt).ConfigureAwait(false)
                         : buffer.Underlying.Read(buffer.Buffer, buffer.FilledBytes, toRead);
@@ -419,7 +556,10 @@ sealed partial class GaussDBReadBuffer : IDisposable
             {
                 ResetPosition();
                 Ensure(Size);
-                len -= Size;
+                // CopyData boundary clamping may have filled fewer bytes than requested.
+                var advanced = ReadBytesLeft;
+                ReadPosition += advanced;
+                len -= advanced;
             }
             ResetPosition();
             Ensure(len);
@@ -449,7 +589,10 @@ sealed partial class GaussDBReadBuffer : IDisposable
             {
                 ResetPosition();
                 await Ensure(Size, async).ConfigureAwait(false);
-                len -= Size;
+                // CopyData boundary clamping may have filled fewer bytes than requested.
+                var advanced = ReadBytesLeft;
+                ReadPosition += advanced;
+                len -= advanced;
             }
             ResetPosition();
             await Ensure(len, async).ConfigureAwait(false);
@@ -619,6 +762,16 @@ sealed partial class GaussDBReadBuffer : IDisposable
             ResetPosition();
         }
 
+        // Respect CopyData message boundaries during binary COPY export.
+        if (_copyDataMessageEnd >= 0)
+        {
+            long room;
+            while ((room = CopyDataRoom) <= 0)
+                ReadCopyDataMessageHeader();
+            if (output.Length > room)
+                output = output.Slice(0, (int)room);
+        }
+
         if (commandScoped)
             return ReadWithTimeout(output);
 
@@ -654,6 +807,16 @@ sealed partial class GaussDBReadBuffer : IDisposable
             {
                 Debug.Assert(buffer.ReadBytesLeft == 0);
                 buffer.ResetPosition();
+            }
+
+            // Respect CopyData message boundaries during binary COPY export.
+            if (buffer._copyDataMessageEnd >= 0)
+            {
+                long room;
+                while ((room = buffer.CopyDataRoom) <= 0)
+                    await buffer.ReadCopyDataMessageHeaderAsync(cancellationToken).ConfigureAwait(false);
+                if (output.Length > room)
+                    output = output.Slice(0, (int)room);
             }
 
             if (commandScoped)
