@@ -643,6 +643,110 @@ INSERT INTO {table} (field_text, field_int4) VALUES ('HELLO', 8)");
     }
 
     [Test]
+    // Regression test for the issue #30 error ("The read on this field has not consumed all of its
+    // bytes (pos: 4, ...)"): servers may split the binary COPY data stream across CopyData messages
+    // at arbitrary offsets, including in the middle of a row or of a single field. Field reads must
+    // transparently consume subsequent CopyData headers instead of decoding them as row data, and
+    // the loop must terminate cleanly on the binary trailer. Also covers the GaussDB file_has_encoding
+    // header extension combined with mid-field message splits.
+    public async Task Exporter_reads_rows_split_across_copy_data_messages([Values(1, 8192)] int chunkSize)
+    {
+        await using var postmasterMock = PgPostmasterMock.Start(ConnectionString);
+        await using var dataSource = CreateDataSource(postmasterMock.ConnectionString);
+        await using var conn = await dataSource.OpenConnectionAsync();
+
+        var server = await postmasterMock.WaitForServerConnection();
+        const string copyCommand = "COPY (SELECT * FROM t) TO STDOUT BINARY";
+        var exportTask = conn.BeginBinaryExportAsync(copyCommand);
+
+        await server.ExpectSimpleQuery(copyCommand);
+        WriteCopyOutResponse(server, numColumns: 2);
+
+        var payload = BuildHeaderAndRowsPayload(
+            flags: FileHasEncodingFlag,
+            extensionPayload: [0, 7],
+            rowsFields:
+            [
+                [Int32ToBigEndianBytes(1), Encoding.UTF8.GetBytes(new string('x', 50000))],
+                [Int32ToBigEndianBytes(2), Encoding.UTF8.GetBytes(new string('y', 131110))],
+                [Int32ToBigEndianBytes(3), Encoding.UTF8.GetBytes(new string('z', 7))],
+            ],
+            trailer: true);
+
+        foreach (var chunk in SplitIntoChunks(payload, chunkSize))
+            WriteCopyData(server, chunk);
+        WriteCopyDone(server);
+        server.WriteCommandComplete("COPY 3");
+        server.WriteReadyForQuery();
+        await server.FlushAsync();
+
+        await using var exporter = await exportTask;
+
+        var rowCount = 0;
+        while ((await exporter.StartRowAsync()) > 0)
+        {
+            var id = await exporter.ReadAsync<int>();
+            var note = await exporter.ReadAsync<string>();
+            Assert.That(id, Is.EqualTo(rowCount + 1));
+            Assert.That(note.Length, Is.EqualTo(rowCount switch
+            {
+                0 => 50000,
+                1 => 131110,
+                _ => 7,
+            }));
+            rowCount++;
+        }
+        Assert.That(rowCount, Is.EqualTo(3));
+    }
+
+    [Test]
+    // Same split-across-messages scenario with a plain PostgreSQL header (no file_has_encoding flag
+    // and no header extension), verifying the boundary handling is independent of the header shape.
+    public async Task Exporter_reads_rows_split_across_copy_data_messages_without_header_extension()
+    {
+        await using var postmasterMock = PgPostmasterMock.Start(ConnectionString);
+        await using var dataSource = CreateDataSource(postmasterMock.ConnectionString);
+        await using var conn = await dataSource.OpenConnectionAsync();
+
+        var server = await postmasterMock.WaitForServerConnection();
+        const string copyCommand = "COPY (SELECT * FROM t) TO STDOUT BINARY";
+        var exportTask = conn.BeginBinaryExportAsync(copyCommand);
+
+        await server.ExpectSimpleQuery(copyCommand);
+        WriteCopyOutResponse(server, numColumns: 2);
+
+        var payload = BuildHeaderAndRowsPayload(
+            flags: 0,
+            extensionPayload: [],
+            rowsFields:
+            [
+                [Int32ToBigEndianBytes(1), Encoding.UTF8.GetBytes(new string('a', 9000))],
+                [Int32ToBigEndianBytes(2), Encoding.UTF8.GetBytes(new string('b', 9000))],
+            ],
+            trailer: true);
+
+        foreach (var chunk in SplitIntoChunks(payload, 1024))
+            WriteCopyData(server, chunk);
+        WriteCopyDone(server);
+        server.WriteCommandComplete("COPY 2");
+        server.WriteReadyForQuery();
+        await server.FlushAsync();
+
+        await using var exporter = await exportTask;
+
+        var rowCount = 0;
+        while ((await exporter.StartRowAsync()) > 0)
+        {
+            var id = await exporter.ReadAsync<int>();
+            var note = await exporter.ReadAsync<string>();
+            Assert.That(id, Is.EqualTo(rowCount + 1));
+            Assert.That(note.Length, Is.EqualTo(9000));
+            rowCount++;
+        }
+        Assert.That(rowCount, Is.EqualTo(2));
+    }
+
+    [Test]
     // Real end-to-end compatibility coverage on GaussDB rather than PgServerMock. This validates that
     // the driver can import and then export multiple rows across normal values, nulls, bytea payloads,
     // and a large text value while preserving a stable export order.
@@ -1588,6 +1692,43 @@ INSERT INTO {table} (field_text, field_int4) VALUES ('HELLO', 1)");
         var payload = new List<byte>(2);
         AppendInt16BigEndian(payload, -1);
         return payload.ToArray();
+    }
+
+    // Builds a binary COPY payload with a header, zero or more rows and optionally the Int16 -1
+    // trailer. Used by the split-across-CopyData regression tests to exercise row/field reads that
+    // span message boundaries at arbitrary offsets.
+    static byte[] BuildHeaderAndRowsPayload(int flags, byte[] extensionPayload, byte[][][] rowsFields, bool trailer)
+    {
+        var payload = new List<byte>(GaussDBRawCopyStream.BinarySignature.Length + 8 + extensionPayload.Length + 128 * rowsFields.Length);
+        payload.AddRange(GaussDBRawCopyStream.BinarySignature);
+        AppendInt32BigEndian(payload, flags);
+        AppendInt32BigEndian(payload, extensionPayload.Length);
+        payload.AddRange(extensionPayload);
+
+        foreach (var rowFields in rowsFields)
+        {
+            AppendInt16BigEndian(payload, checked((short)rowFields.Length));
+            foreach (var field in rowFields)
+            {
+                AppendInt32BigEndian(payload, field.Length);
+                payload.AddRange(field);
+            }
+        }
+
+        if (trailer)
+            AppendInt16BigEndian(payload, -1);
+        return payload.ToArray();
+    }
+
+    static IEnumerable<byte[]> SplitIntoChunks(byte[] payload, int chunkSize)
+    {
+        for (var offset = 0; offset < payload.Length; offset += chunkSize)
+        {
+            var length = Math.Min(chunkSize, payload.Length - offset);
+            var chunk = new byte[length];
+            Buffer.BlockCopy(payload, offset, chunk, 0, length);
+            yield return chunk;
+        }
     }
 
     static byte[] Concat(params byte[][] payloads)

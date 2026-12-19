@@ -32,7 +32,6 @@ public sealed class GaussDBBinaryExporter : ICancelable
     GaussDBConnector _connector;
     GaussDBReadBuffer _buf;
     bool _isConsumed, _isDisposed;
-    long _endOfMessagePos;
 
     short _column;
     // The actual number of columns in the current row payload. Some servers emit the last row and the
@@ -80,6 +79,11 @@ public sealed class GaussDBBinaryExporter : ICancelable
 
         using var registration = _connector.StartNestedCancellableOperation(cancellationToken, attemptPgCancellation: false);
 
+        // From this point on the connection only carries the COPY data stream and protocol messages
+        // belonging to this export; keep the buffer from over-reading past the requested bytes so
+        // CopyData payloads never get pulled in before their message header is parsed.
+        _buf.SetCopyFillMode();
+
         CopyOutResponseMessage copyOutResponse;
         var msg = await _connector.ReadMessage(async).ConfigureAwait(false);
         switch (msg.Code)
@@ -105,14 +109,16 @@ public sealed class GaussDBBinaryExporter : ICancelable
         NumColumns = copyOutResponse.NumColumns;
         _columnInfoCache = new PgConverterInfo[NumColumns];
         _rowsExported = 0;
-        _endOfMessagePos = _buf.CumulativeReadPosition;
         await ReadHeader(async).ConfigureAwait(false);
     }
 
     async Task ReadHeader(bool async)
     {
         var msg = await _connector.ReadMessage(async).ConfigureAwait(false);
-        _endOfMessagePos = _buf.CumulativeReadPosition + Expect<CopyDataMessage>(msg, _connector).Length;
+        // Field reads may cross CopyData message boundaries (servers are free to split the COPY stream
+        // at arbitrary offsets, e.g. in the middle of a row or even a single field); make the read
+        // buffer consume subsequent CopyData headers transparently instead of decoding them as data.
+        _buf.SetCopyDataMessageEnd(_buf.CumulativeReadPosition + Expect<CopyDataMessage>(msg, _connector).Length);
         var headerLen = GaussDBRawCopyStream.BinarySignature.Length + 4 + 4;
         await _buf.Ensure(headerLen, async).ConfigureAwait(false);
 
@@ -180,13 +186,16 @@ public sealed class GaussDBBinaryExporter : ICancelable
         // with the binary trailer. Only read the next backend message after the current payload is fully
         // consumed; otherwise a trailing CopyDone can be mistaken for a row payload boundary.
         var atRowBoundary = _column == BeforeRow || _column == _currentRowColumnCount;
-        if (atRowBoundary && _buf.CumulativeReadPosition == _endOfMessagePos)
+        if (atRowBoundary && _buf.CopyDataMessageFullyConsumed)
         {
+            // The next bytes belong to a protocol message header; lift the COPY data boundary while
+            // we parse it, and re-arm it below if another CopyData payload follows.
+            _buf.ClearCopyDataMessageEnd();
             var msg = await _connector.ReadMessage(async).ConfigureAwait(false);
             switch (msg.Code)
             {
             case BackendMessageCode.CopyData:
-                _endOfMessagePos = _buf.CumulativeReadPosition + ((CopyDataMessage)msg).Length;
+                _buf.SetCopyDataMessageEnd(_buf.CumulativeReadPosition + ((CopyDataMessage)msg).Length);
                 break;
             case BackendMessageCode.CopyDone:
                 // PostgreSQL binary COPY normally ends with an Int16 -1 trailer inside the last CopyData
@@ -196,6 +205,8 @@ public sealed class GaussDBBinaryExporter : ICancelable
                 await ConsumeCopyCompletionMessages(async).ConfigureAwait(false);
                 _column = BeforeRow;
                 _isConsumed = true;
+                _buf.ClearCopyDataMessageEnd();
+                _buf.ClearCopyFillMode();
                 return -1;
             default:
                 throw _connector.UnexpectedMessageReceived(msg.Code);
@@ -211,6 +222,10 @@ public sealed class GaussDBBinaryExporter : ICancelable
         // still follows it with the protocol-level CopyDone message.
         if (numColumns == BinaryCopyTrailer)
         {
+            // The COPY data stream is over; CopyDone and the completion messages that follow are regular
+            // protocol messages, so lift the boundary guard before parsing them.
+            _buf.ClearCopyDataMessageEnd();
+            _buf.ClearCopyFillMode();
             Expect<CopyDoneMessage>(await _connector.ReadMessage(async).ConfigureAwait(false), _connector);
             await ConsumeCopyCompletionMessages(async).ConfigureAwait(false);
             _column = BeforeRow;
@@ -535,7 +550,10 @@ public sealed class GaussDBBinaryExporter : ICancelable
                 else
                     PgReader.Commit();
                 // Finish the current CopyData message
-                await _buf.Skip(async, checked((int)(_endOfMessagePos - _buf.CumulativeReadPosition))).ConfigureAwait(false);
+                await _buf.Skip(async, _buf.CopyDataMessageRemaining).ConfigureAwait(false);
+                // The COPY data stream is fully consumed; resume normal message parsing.
+                _buf.ClearCopyDataMessageEnd();
+                _buf.ClearCopyFillMode();
                 // Read to the end
                 _connector.SkipUntil(BackendMessageCode.CopyDone);
                 // We intentionally do not pass a CancellationToken since we don't want to cancel cleanup
