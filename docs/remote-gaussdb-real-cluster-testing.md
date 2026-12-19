@@ -19,7 +19,7 @@ terminate the current backend session to validate reconnect and failover behavio
 - Permission for the test user to execute the statements required by the scenarios. Some
   scenarios use `SELECT get_nodename()`, query `pgxc_node`, or terminate the current test
   backend through a control connection.
-- .NET 8 SDK/runtime on the client machine.
+- .NET 10 SDK/runtime on the client machine.
 - Local loopback networking available on the client machine. The scenario runner uses local
   TCP proxies to simulate disconnects, connection refusal, and endpoint remapping.
 

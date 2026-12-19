@@ -11,7 +11,7 @@ primary test path.
 
 - A reachable GaussDB server.
 - A test login user that can create and drop a disposable database.
-- .NET 8 SDK/runtime on the client machine.
+- .NET 10 SDK/runtime on the client machine.
 - `gsql` is recommended for creating and dropping the disposable test database.
 
 Do not run the test suite against a shared or important database. The tests create, modify,
@@ -77,13 +77,13 @@ dotnet tool restore
 dotnet tool run dotnet-exec ./build.cs --args --target=test
 ```
 
-If multiple dotnet installations are present, verify that the selected one can run `net8.0`:
+If multiple dotnet installations are present, verify that the selected one can run `net10.0`:
 
 ```powershell
 dotnet --info
 ```
 
-On Windows, if the system-wide dotnet install does not contain the .NET 8 runtime, prepend
+On Windows, if the system-wide dotnet install does not contain the .NET 10 runtime, prepend
 the user-local dotnet install before running tests:
 
 ```powershell

@@ -3,6 +3,9 @@
     <PropertyGroup>
         <TargetFramework>netstandard2.0</TargetFramework>
         <NoWarn>1591</NoWarn>
+        <!-- The builder generator still implements the non-incremental ISourceGenerator; migrating to
+             IIncrementalGenerator is tracked separately, so silence the analyzer enforcement for now. -->
+        <NoWarn>$(NoWarn);RS1035;RS1042</NoWarn>
         <EnforceExtendedAnalyzerRules>true</EnforceExtendedAnalyzerRules>
         <!-- <EmitCompilerGeneratedFiles>true</EmitCompilerGeneratedFiles> -->
         <IsPackable>false</IsPackable>

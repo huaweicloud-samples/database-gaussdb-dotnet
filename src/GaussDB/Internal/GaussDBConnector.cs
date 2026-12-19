@@ -892,11 +892,11 @@ public sealed partial class GaussDBConnector
                     // Windows crypto API has a bug with pem certs
                     // See #3650
                     using var previousCert = cert;
-                    cert = new X509Certificate2(cert.Export(X509ContentType.Pkcs12));
+                    cert = X509CertificateLoader.LoadPkcs12(cert.Export(X509ContentType.Pkcs12), null);
                 }
             }
 
-            cert ??= new X509Certificate2(certPath, password);
+            cert ??= X509CertificateLoader.LoadPkcs12FromFile(certPath, password);
             clientCertificates.Add(cert);
 
             _certificate = cert;
@@ -1737,7 +1737,9 @@ public sealed partial class GaussDBConnector
                     certs.ImportFromPemFile(certRootPath);
 
                 if (certs.Count == 0)
-                    certs.Add(new X509Certificate2(certRootPath));
+                    // Not PEM: a DER-encoded X.509 root certificate (or PFX). LoadCertificateFromFile
+                    // auto-detects the format, matching the old X509Certificate2(path) behavior.
+                    certs.Add(X509CertificateLoader.LoadCertificateFromFile(certRootPath));
             }
 
             chain.ChainPolicy.CustomTrustStore.AddRange(certs);
