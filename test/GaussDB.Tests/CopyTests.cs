@@ -649,7 +649,9 @@ INSERT INTO {table} (field_text, field_int4) VALUES ('HELLO', 8)");
     // transparently consume subsequent CopyData headers instead of decoding them as row data, and
     // the loop must terminate cleanly on the binary trailer. Also covers the GaussDB file_has_encoding
     // header extension combined with mid-field message splits.
-    public async Task Exporter_reads_rows_split_across_copy_data_messages([Values(1, 8192)] int chunkSize)
+    // Chunk sizes stay below the mock write buffer capacity (8KB): a single CopyData message larger
+    // than that cannot be written by the mock in one piece.
+    public async Task Exporter_reads_rows_split_across_copy_data_messages([Values(1, 4096)] int chunkSize)
     {
         await using var postmasterMock = PgPostmasterMock.Start(ConnectionString);
         await using var dataSource = CreateDataSource(postmasterMock.ConnectionString);
@@ -674,7 +676,14 @@ INSERT INTO {table} (field_text, field_int4) VALUES ('HELLO', 8)");
             trailer: true);
 
         foreach (var chunk in SplitIntoChunks(payload, chunkSize))
+        {
+            // The mock write buffer is small; flush periodically so large chunked payloads
+            // don't overflow it (WriteBytes asserts against WriteSpaceLeft).
+            if (server.WriteBuffer.WriteSpaceLeft < chunk.Length + 16)
+                await server.FlushAsync();
             WriteCopyData(server, chunk);
+        }
+        await server.FlushAsync();
         WriteCopyDone(server);
         server.WriteCommandComplete("COPY 3");
         server.WriteReadyForQuery();
@@ -726,7 +735,12 @@ INSERT INTO {table} (field_text, field_int4) VALUES ('HELLO', 8)");
             trailer: true);
 
         foreach (var chunk in SplitIntoChunks(payload, 1024))
+        {
+            if (server.WriteBuffer.WriteSpaceLeft < chunk.Length + 16)
+                await server.FlushAsync();
             WriteCopyData(server, chunk);
+        }
+        await server.FlushAsync();
         WriteCopyDone(server);
         server.WriteCommandComplete("COPY 2");
         server.WriteReadyForQuery();
