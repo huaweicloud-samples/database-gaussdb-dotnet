@@ -601,7 +601,11 @@ public class SecurityTests : TestBase
         using var conn = OpenConnection();
         var sslSupport = (string)conn.ExecuteScalar("SHOW ssl")!;
         if (sslSupport == "off")
-            IgnoreExceptOnBuildServer("SSL support isn't enabled at the backend");
+            // The baseline CI openGauss service has no backend SSL and excludes SecurityTests via
+            // GAUSSDB_TEST_FILTER. NUnit still runs this OneTimeSetUp under a negative filter, so use
+            // Ignore (an earlier Fail only stayed silent because NUnit3TestAdapter 4.x reported fixture
+            // setup failures as skipped; 5.x propagates them as a non-zero exit code).
+            Assert.Ignore("SSL support isn't enabled at the backend");
     }
 
     #endregion
