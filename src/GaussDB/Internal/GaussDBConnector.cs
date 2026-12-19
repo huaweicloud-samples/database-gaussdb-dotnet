@@ -1737,8 +1737,9 @@ public sealed partial class GaussDBConnector
                     certs.ImportFromPemFile(certRootPath);
 
                 if (certs.Count == 0)
-                    // This is not a PEM certificate, probably PFX
-                    certs.Add(X509CertificateLoader.LoadPkcs12FromFile(certRootPath, null));
+                    // Not PEM: a DER-encoded X.509 root certificate (or PFX). LoadCertificateFromFile
+                    // auto-detects the format, matching the old X509Certificate2(path) behavior.
+                    certs.Add(X509CertificateLoader.LoadCertificateFromFile(certRootPath));
             }
 
             chain.ChainPolicy.CustomTrustStore.AddRange(certs);
